@@ -21,6 +21,41 @@ CORPORATE_SEGMENTS = ["Retail", "Real Estate", "Crypto/MSB", "Manufacturing"]
 CORPORATE_WEIGHTS = [0.4, 0.3, 0.1, 0.2]
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
 
+# Hidden money-laundering behaviour. These customers have no sanctions or PEP
+# flag, so the rules engine cannot see them. They can be found only through
+# their transactions and shared IPs, which is what the ML engine is for.
+HIDDEN_RISK_RATE = 0.04
+HIDDEN_RISK_LOGIT_BOOST = 3.5
+TYPOLOGIES = ["structuring", "crypto", "wire"]
+TYPOLOGY_WEIGHTS = [0.4, 0.3, 0.3]
+TYPOLOGY_TX_SHARE = 0.65  # share of a hidden-risk customer's transactions that follow the typology
+RING_RATE = 0.6  # share of hidden-risk customers who log in from the shared ring IPs
+RING_IPS = ["192.168.1.50", "10.0.0.99"]
+PUBLIC_WIFI_IPS = ["203.0.113.10", "203.0.113.20", "203.0.113.30"]
+PUBLIC_WIFI_RATE_PCT = 0.5  # percent of ordinary logins from a shared public Wi-Fi IP
+
+# Transaction activity levels.
+CORPORATE_TX_MULTIPLIER = 3.0
+HIDDEN_RISK_TX_MULTIPLIER = 2.0
+CORPORATE_AMOUNT_MULTIPLIER = 3.0
+MAX_TX_PER_CUSTOMER = 9999
+
+CUSTOMER_COLUMNS = [
+    "customer_id",
+    "entity_type",
+    "industry_segment",
+    "age_years",
+    "country_of_residence",
+    "account_age_months",
+    "onboarding_channel",
+    "declared_annual_income",
+    "cash_intensive_business",
+    "pep_status",
+    "sanctions_hit",
+    "occupation_risk",
+    "historic_risk",
+]
+
 
 def env_int(name: str, default: int) -> int:
     try:
@@ -46,6 +81,11 @@ def random_array_value(values, seed):
 
 
 def build_customer_df(spark, count, seed):
+    """Build customers, keeping the internal id, hidden_typology and ip_ring columns.
+
+    The internal columns drive transaction and network generation. They are
+    dropped before the customers table is written.
+    """
     customers = spark.range(1, count + 1).withColumn(
         "entity_type",
         weighted_choice(["Individual", "Corporate"], [0.85, 0.15], seed),
@@ -100,6 +140,23 @@ def build_customer_df(spark, count, seed):
         F.floor(F.rand(seed + 15) * 5 + 1),
     )
 
+    # Plant hidden-risk customers among those the rules engine will not flag.
+    invisible_to_rules = (F.col("sanctions_hit") == 0) & (F.col("pep_status") == 0)
+    customers = customers.withColumn(
+        "hidden_typology",
+        F.when(
+            invisible_to_rules & (F.rand(seed + 17) < HIDDEN_RISK_RATE),
+            weighted_choice(TYPOLOGIES, TYPOLOGY_WEIGHTS, seed + 18),
+        ),
+    )
+    customers = customers.withColumn(
+        "ip_ring",
+        F.when(
+            F.col("hidden_typology").isNotNull() & (F.rand(seed + 19) < RING_RATE),
+            random_array_value(RING_IPS, seed + 20),
+        ),
+    )
+
     risk_logit = (
         F.lit(-3.5)
         + F.col("sanctions_hit") * 4.0
@@ -110,6 +167,7 @@ def build_customer_df(spark, count, seed):
         + F.col("cash_intensive_business") * 0.45
         + F.when(F.col("industry_segment") == "Crypto/MSB", 0.65).otherwise(0.0)
         + F.when(F.col("onboarding_channel") == "Third-Party-Broker", 0.25).otherwise(0.0)
+        + F.when(F.col("hidden_typology").isNotNull(), HIDDEN_RISK_LOGIT_BOOST).otherwise(0.0)
     )
     latent_risk_propensity = 1.0 / (1.0 + F.exp(-risk_logit))
     medium_probability = (1.0 - latent_risk_propensity) * (0.35 + 0.25 * latent_risk_propensity)
@@ -121,66 +179,114 @@ def build_customer_df(spark, count, seed):
         .otherwise("Low"),
     )
 
-    return customers.select(
-        F.format_string("C%05d", "id").alias("customer_id"),
+    return customers.withColumn("customer_id", F.format_string("C%05d", "id")).select(
+        "id", *CUSTOMER_COLUMNS, "hidden_typology", "ip_ring"
+    )
+
+
+def build_transaction_df(customers, avg_per_customer, seed):
+    """Give each customer a number of transactions based on their activity level, then generate them.
+
+    Companies trade more than individuals, and hidden-risk customers trade more
+    than both. Most of a hidden-risk customer's transactions follow their
+    typology, and the rest look ordinary.
+    """
+    is_corporate = F.col("entity_type") == "Corporate"
+    typology = F.col("hidden_typology")
+    corporate_share = 0.15
+    individual_mean = avg_per_customer / ((1 - corporate_share) + corporate_share * CORPORATE_TX_MULTIPLIER)
+
+    mean_tx = (
+        F.lit(individual_mean)
+        * F.when(is_corporate, CORPORATE_TX_MULTIPLIER).otherwise(1.0)
+        * F.when(typology.isNotNull(), HIDDEN_RISK_TX_MULTIPLIER).otherwise(1.0)
+    )
+    # 1 + exponential draw: every customer has at least one transaction, with a long tail of heavy users.
+    tx_count = F.least(
+        F.lit(MAX_TX_PER_CUSTOMER),
+        (F.lit(1) + F.floor(-F.greatest(mean_tx - 1, F.lit(0.0)) * F.log(1 - F.rand(seed)))).cast("int"),
+    )
+    transactions = customers.select(
+        "id",
+        "customer_id",
         "entity_type",
-        "industry_segment",
-        "age_years",
-        "country_of_residence",
-        "account_age_months",
-        "onboarding_channel",
-        "declared_annual_income",
         "cash_intensive_business",
-        "pep_status",
-        "sanctions_hit",
-        "occupation_risk",
-        "historic_risk",
+        "hidden_typology",
+        F.explode(F.sequence(F.lit(1), tx_count)).alias("seq"),
     )
 
-
-def build_transaction_df(spark, count, customer_count, seed):
-    transactions = spark.range(1, count + 1).withColumn(
+    transactions = transactions.withColumn(
+        "is_typology",
+        typology.isNotNull() & (F.rand(seed + 1) < TYPOLOGY_TX_SHARE),
+    )
+    is_typology = F.col("is_typology")
+    legit_business_cash = (F.col("cash_intensive_business") == 1) & (F.rand(seed + 2) < 0.3)
+    transactions = transactions.withColumn(
         "transaction_type",
-        weighted_choice(TX_TYPES, TX_WEIGHTS, seed),
+        F.when(is_typology & (typology == "structuring"), F.lit("Cash Deposit"))
+        .when(is_typology & (typology == "crypto"), F.lit("Crypto Purchase"))
+        .when(is_typology & (typology == "wire"), F.lit("International Wire"))
+        .when(legit_business_cash, F.lit("Cash Deposit"))
+        .otherwise(weighted_choice(TX_TYPES, TX_WEIGHTS, seed + 3)),
     )
-    transaction_type = F.col("transaction_type")
-    is_cash = transaction_type.isin("Cash Deposit", "Cash Withdrawal")
+
+    tx_type = F.col("transaction_type")
+    is_cash = tx_type.isin("Cash Deposit", "Cash Withdrawal")
+    scale = F.when(is_corporate, CORPORATE_AMOUNT_MULTIPLIER).otherwise(1.0)
     amount = (
-        F.when(transaction_type == "International Wire", 5000 + F.rand(seed + 1) * 145000)
-        .when(is_cash, 100 + F.rand(seed + 2) * 9850)
-        .when(transaction_type == "Crypto Purchase", 500 + F.rand(seed + 3) * 24500)
-        .otherwise(50 + F.rand(seed + 4) * 74950)
+        # Typology amounts: just-under-threshold cash, large crypto, large cross-border wires.
+        F.when(is_typology & (typology == "structuring"), 8000 + F.rand(seed + 4) * 1990)
+        .when(is_typology & (typology == "crypto"), 5000 + F.rand(seed + 5) * 20000)
+        .when(is_typology & (typology == "wire"), 20000 + F.rand(seed + 6) * 130000)
+        # Ordinary amounts.
+        .when(is_cash & (F.col("cash_intensive_business") == 1), 500 + F.rand(seed + 7) * 14500)
+        .when(is_cash, 50 + F.rand(seed + 8) * 4950)
+        .when(tx_type == "International Wire", (1000 + F.rand(seed + 9) * 39000) * scale)
+        .when(tx_type == "Crypto Purchase", 50 + F.rand(seed + 10) * 2950)
+        .when(tx_type == "P2P Payment", 10 + F.rand(seed + 11) * 1990)
+        .otherwise((50 + F.rand(seed + 12) * 19950) * scale)
     )
     cross_border = (
-        F.when(transaction_type == "International Wire", 1)
+        F.when(tx_type == "International Wire", 1)
         .when(is_cash, 0)
-        .when(transaction_type == "Crypto Purchase", F.floor(F.rand(seed + 5) * 2))
-        .otherwise(F.when(F.rand(seed + 6) > 0.9, 1).otherwise(0))
+        .when(is_typology & (typology == "crypto"), F.when(F.rand(seed + 13) < 0.7, 1).otherwise(0))
+        .when(tx_type == "Crypto Purchase", F.when(F.rand(seed + 14) < 0.3, 1).otherwise(0))
+        .otherwise(F.when(F.rand(seed + 15) > 0.95, 1).otherwise(0))
     )
     return transactions.select(
-        F.format_string("TX%07d", "id").alias("tx_id"),
-        F.format_string(
-            "C%05d",
-            F.floor(F.rand(seed + 7) * customer_count + 1).cast("int"),
-        ).alias("customer_id"),
+        F.format_string("TX%05d-%04d", "id", "seq").alias("tx_id"),
+        "customer_id",
         F.round(amount, 2).alias("amount"),
         cross_border.alias("is_cross_border"),
         "transaction_type",
     )
 
 
-def build_network_df(spark, count, customer_count, seed):
-    logs = spark.range(1, count + 1)
-    shared_ip = F.array(F.lit("192.168.1.50"), F.lit("10.0.0.99"))
-    shared_index = (F.floor(F.rand(seed + 1) * 2) + 1).cast("int")
-    random_ip = F.concat(F.lit("192.168.1."), (F.floor(F.rand(seed + 2) * 156) + 100).cast("string"))
+def build_network_df(spark, customers, count, customer_count, seed):
+    """Log-in events. Ordinary customers each get their own IP. The ring shares the planted IPs."""
+    logs = spark.range(1, count + 1).select(
+        F.col("id").alias("log_id"),
+        (F.pmod(F.col("id") - 1, F.lit(customer_count)) + 1).alias("id"),
+    )
+    logs = logs.join(customers.select("id", "customer_id", "ip_ring"), on="id", how="inner")
+
+    # One address per customer from the 100.64.0.0/10 range (unique up to ~4M customers).
+    personal_ip = F.format_string(
+        "100.%d.%d.%d",
+        (F.lit(64) + F.pmod(F.floor(F.col("id") / 65536), F.lit(64))).cast("int"),
+        F.pmod(F.floor(F.col("id") / 256), F.lit(256)).cast("int"),
+        F.pmod(F.col("id"), F.lit(256)).cast("int"),
+    )
+    # Hash-based draws stay reproducible after the join, unlike rand().
+    wifi_draw = F.pmod(F.hash("log_id", F.lit(seed)), F.lit(10000)) / 100.0
+    wifi_index = (F.pmod(F.hash("log_id", F.lit(seed + 1)), F.lit(len(PUBLIC_WIFI_IPS))) + 1).cast("int")
+    wifi_ip = F.element_at(F.array(*[F.lit(ip) for ip in PUBLIC_WIFI_IPS]), wifi_index)
+
     return logs.select(
-        F.format_string(
-            "C%05d",
-            (F.pmod(F.col("id") - 1, F.lit(customer_count)) + 1).cast("int"),
-        ).alias("customer_id"),
-        F.when(F.rand(seed) > 0.95, F.element_at(shared_ip, shared_index))
-        .otherwise(random_ip)
+        "customer_id",
+        F.when(F.col("ip_ring").isNotNull(), F.col("ip_ring"))
+        .when(wifi_draw < PUBLIC_WIFI_RATE_PCT, wifi_ip)
+        .otherwise(personal_ip)
         .alias("ip_address"),
     )
 
@@ -202,10 +308,10 @@ def build_feedback_df(spark, count, customer_count, seed):
     )
 
 
-def write_table(df, table_name, expected_count):
+def write_table(spark, df, table_name):
     table = f"{DATABASE}.{table_name}"
     df.write.mode("overwrite").saveAsTable(table)
-    print(f"Created {table} with {expected_count} records.")
+    print(f"Created {table} with {spark.table(table).count()} records.")
 
 
 def remap_customer_ids(rows, customer_count):
@@ -218,9 +324,29 @@ def remap_customer_ids(rows, customer_count):
     return mapped_rows
 
 
+def print_hidden_risk_summary(customers):
+    print("Hidden-risk customers planted (invisible to the rules engine):")
+    summary = (
+        customers.where(F.col("hidden_typology").isNotNull())
+        .groupBy("hidden_typology")
+        .agg(
+            F.count("*").alias("customers"),
+            F.sum(F.when(F.col("ip_ring").isNotNull(), 1).otherwise(0)).alias("in_ip_ring"),
+            F.sum(F.when(F.col("historic_risk") == "High", 1).otherwise(0)).alias("labelled_high"),
+        )
+        .orderBy("hidden_typology")
+        .collect()
+    )
+    for row in summary:
+        print(
+            f"  {row['hidden_typology']:<12} customers={row['customers']:>5} "
+            f"in_ip_ring={row['in_ip_ring']:>5} labelled_high={row['labelled_high']:>5}"
+        )
+
+
 def main():
     customer_count = env_int("AML_CUSTOMER_COUNT", 5000)
-    transaction_count = env_int("AML_TRANSACTION_COUNT", 15000)
+    transaction_count = env_int("AML_TRANSACTION_COUNT", 50000)  # target total; actual varies by activity level
     network_count = env_int("AML_NETWORK_COUNT", 5000)
     feedback_count = env_int("AML_FEEDBACK_COUNT", 500)
     seed = env_int("AML_RANDOM_SEED", 42)
@@ -230,21 +356,25 @@ def main():
         spark.sql(f"CREATE DATABASE IF NOT EXISTS {DATABASE}")
         print(f"Database '{DATABASE}' is ready.")
 
-        write_table(build_customer_df(spark, customer_count, seed), "customers", customer_count)
+        # Cached so transactions and network logs see the same hidden-risk assignments.
+        customers = build_customer_df(spark, customer_count, seed).cache()
+
+        write_table(spark, customers.select(*CUSTOMER_COLUMNS), "customers")
+        print_hidden_risk_summary(customers)
         write_table(
-            build_transaction_df(spark, transaction_count, customer_count, seed + 100),
+            spark,
+            build_transaction_df(customers, transaction_count / customer_count, seed + 100),
             "transactions",
-            transaction_count,
         )
         write_table(
-            build_network_df(spark, network_count, customer_count, seed + 200),
+            spark,
+            build_network_df(spark, customers, network_count, customer_count, seed + 200),
             "network_logs",
-            network_count,
         )
         write_table(
+            spark,
             build_feedback_df(spark, feedback_count, customer_count, seed + 300),
             "compliance_feedback",
-            feedback_count,
         )
 
         media_data = [
@@ -263,9 +393,7 @@ def main():
             Row(customer_id="C00555", article_snippet="Local entrepreneur wins 'Business Leader of the Year' award for community investments and philanthropic efforts."),
         ]
         media_data = remap_customer_ids(media_data, customer_count)
-        media_df = spark.createDataFrame(media_data)
-        media_df.write.mode("overwrite").saveAsTable(f"{DATABASE}.adverse_media")
-        print(f"Created {DATABASE}.adverse_media with {len(media_data)} records.")
+        write_table(spark, spark.createDataFrame(media_data), "adverse_media")
 
         agent_text_data = [
             Row(customer_id="C00010", document_type="SWIFT_Note", text="Payment for consulting services. Beneficiary located in standard jurisdiction. Invoice attached."),
@@ -274,10 +402,9 @@ def main():
             Row(customer_id="C00200", document_type="Corp_Registry", text="Complex ownership structure. UBO obfuscated behind two layers of offshore holding companies in high-risk jurisdictions."),
         ]
         agent_text_data = remap_customer_ids(agent_text_data, customer_count)
-        notes_df = spark.createDataFrame(agent_text_data)
-        notes_df.write.mode("overwrite").saveAsTable(f"{DATABASE}.unstructured_notes")
-        print(f"Created {DATABASE}.unstructured_notes with {len(agent_text_data)} records.")
+        write_table(spark, spark.createDataFrame(agent_text_data), "unstructured_notes")
 
+        customers.unpersist()
         print("Database setup complete. All tables are ready for querying.")
     finally:
         spark.stop()
