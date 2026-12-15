@@ -1,9 +1,8 @@
-pyspark
-pandas
-scikit-learn
-xgboost
-networkx
-transformers
-torch
-streamlit
-requests
+# Packages the scripts need that the standard Cloudera AI Python runtime lacks.
+# Already in the runtime (do not list): pandas, numpy, requests.
+# PySpark comes from the Spark Runtime Addon. Do not pip-install it, because
+# that would replace the cluster-matched Spark build.
+
+catboost   # 2a_model_training.py, 2b_risk_scoring.py
+mlflow     # 2a_model_training.py, 2b_risk_scoring.py
+pyarrow    # needed by the pandas UDF and Arrow toPandas() calls in 2a and 2b
