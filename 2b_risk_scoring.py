@@ -3,9 +3,10 @@
 Cloudera AI (CAI) AML Pipeline - Dual-Engine Scoring Phase
 -------------------------------------------------------------------
 This script executes the daily production scoring run. It applies the 
-deterministic Rules Matrix natively in PySpark, fetches the latest 
-trained ML model from MLflow, and uses a Pandas UDF to execute 
+deterministic Rules Matrix natively in PySpark, fetches the latest
+trained ML model from MLflow, and uses a Pandas UDF to execute
 distributed inference. High-risk alerts are routed to the EDD queue.
+The adverse media rule uses the LLM scores from 1b_adverse_media_llm.py.
 """
 
 import os
@@ -14,11 +15,13 @@ import mlflow.catboost
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType
+from pyspark.sql.utils import AnalysisException
 
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
 EXPERIMENT_NAME = os.getenv("AML_MLFLOW_EXPERIMENT", "AML_Behavioral_Scoring")
 TRAINING_RUN_NAME = "CatBoost_Regular_Scoring"
 EDD_THRESHOLD = 70.0
+SEVERE_MEDIA_THRESHOLD = 0.85  # LLM risk score from 1b_adverse_media_llm.py
 FEATURE_COLS = [
     "age_years",
     "account_age_months",
@@ -36,18 +39,28 @@ def apply_rules_engine(df):
     return df.withColumn(
         "rule_score",
         F.when(F.col("sanctions_hit") == 1, 100.0)
-        .when(F.col("pep_status") == 2, 95.0)  
-        .when(F.col("max_nlp_risk_score") > 0.85, 90.0)  
-        .when(F.col("pep_status") == 1, 75.0)  
+        .when(F.col("pep_status") == 2, 95.0)
+        .when(F.col("llm_media_risk_score") >= SEVERE_MEDIA_THRESHOLD, 90.0)
+        .when(F.col("pep_status") == 1, 75.0)
         .otherwise(0.0)
     ).withColumn(
         "rule_reason",
         F.when(F.col("sanctions_hit") == 1, "Sanctions Match")
         .when(F.col("pep_status") == 2, "Foreign PEP")
-        .when(F.col("max_nlp_risk_score") > 0.85, "Severe Adverse Media")
+        .when(F.col("llm_media_risk_score") >= SEVERE_MEDIA_THRESHOLD, "Severe Adverse Media")
         .when(F.col("pep_status") == 1, "Domestic PEP")
         .otherwise("None")
     )
+
+
+def load_llm_media_scores(spark):
+    """Highest LLM adverse media score per customer, from 1b_adverse_media_llm.py."""
+    table = f"{DATABASE}.adverse_media_llm"
+    try:
+        scores = spark.table(table)
+    except AnalysisException as error:
+        raise RuntimeError(f"{table} not found. Run 1b_adverse_media_llm.py first.") from error
+    return scores.groupBy("customer_id").agg(F.max("llm_risk_score").alias("llm_media_risk_score"))
 
 
 def fetch_latest_model():
@@ -91,7 +104,11 @@ def main():
 
     try:
         print(f"Loading master feature table from {DATABASE}...")
-        features_df = spark.table(f"{DATABASE}.customer_features_base")
+        features_df = (
+            spark.table(f"{DATABASE}.customer_features_base")
+            .join(load_llm_media_scores(spark), on="customer_id", how="left")
+            .fillna(0.0, subset=["llm_media_risk_score"])
+        )
 
         # 1. Apply Deterministic Rules Matrix
         print("Executing Rules Matrix...")
@@ -104,7 +121,6 @@ def main():
             "industry_segment",
             "sanctions_hit",
             "pep_status",
-            "max_nlp_risk_score",
         }
         missing_columns = required_columns - set(features_df.columns)
         if missing_columns:
@@ -164,7 +180,8 @@ def main():
 
         output_cols = [
             "customer_id", "entity_type", "industry_segment", 
-            "rule_score", "rule_reason", "ml_score", "final_risk_score", "routing_decision"
+            "rule_score", "rule_reason", "llm_media_risk_score", "ml_score",
+            "final_risk_score", "routing_decision"
         ]
         final_scores_df = final_df.select(output_cols)
 
