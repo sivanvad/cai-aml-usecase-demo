@@ -3,6 +3,9 @@
 # PySpark comes from the Spark Runtime Addon. Do not pip-install it, because
 # that would replace the cluster-matched Spark build.
 
-catboost   # 2a_model_training.py, 2b_risk_scoring.py
-mlflow     # 2a_model_training.py, 2b_risk_scoring.py
-pyarrow    # needed by the pandas UDF and Arrow toPandas() calls in 2a and 2b
+# Already in the runtime and used here: requests (LLM calls), impyla (review app).
+
+catboost   # 2a_model_training.py, 2b_risk_scoring.py, 3_edd_enrichment.py
+mlflow     # 2a_model_training.py, 2b_risk_scoring.py, 3_edd_enrichment.py
+pyarrow    # needed by the pandas UDF and Arrow toPandas() calls in 2a, 2b and 3
+streamlit  # app/review_app.py

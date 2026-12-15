@@ -34,6 +34,33 @@ RING_IPS = ["192.168.1.50", "10.0.0.99"]
 PUBLIC_WIFI_IPS = ["203.0.113.10", "203.0.113.20", "203.0.113.30"]
 PUBLIC_WIFI_RATE_PCT = 0.5  # percent of ordinary logins from a shared public Wi-Fi IP
 
+# Unstructured notes (document_type, text) for stage 3 enrichment to read.
+TYPOLOGY_NOTE_RATE = 0.7  # share of hidden-risk customers with a note about their behaviour
+RING_NOTE_RATE = 0.5  # share of IP-ring members with a fraud-operations note
+BENIGN_NOTE_RATE = 0.03  # share of ordinary customers with a routine note
+TYPOLOGY_NOTES = {
+    "structuring": [
+        ("Branch_Memo", "Customer made several cash deposits just under 10,000 at different branches on the same day. Declined to state the source of funds."),
+        ("Branch_Memo", "Teller noted the customer asked how much cash can be deposited before a report is filed."),
+    ],
+    "crypto": [
+        ("KYC_Review", "Incoming funds are converted to crypto within hours and sent to external wallets. Stated purpose: 'personal investment'."),
+        ("KYC_Review", "Customer receives many small transfers from unrelated individuals, then buys crypto with the combined balance."),
+    ],
+    "wire": [
+        ("SWIFT_Note", "Urgent wire transfer. Purpose vague: 'Management fees'. Routing through three intermediary shell banks."),
+        ("SWIFT_Note", "Outgoing wire to a newly incorporated company in a high-risk jurisdiction. Invoices are round amounts with no goods described."),
+    ],
+}
+RING_NOTES = [
+    ("Fraud_Ops_Alert", "Online banking logins for this account come from a device and IP address also used by several unrelated customers."),
+]
+BENIGN_NOTES = [
+    ("SWIFT_Note", "Payment for consulting services. Beneficiary located in standard jurisdiction. Invoice attached."),
+    ("Corp_Registry", "Ultimate Beneficial Owner (UBO) clearly identified as local retail operator. Transparent structure."),
+    ("KYC_Review", "Customer provided payslips and tax returns that match declared income. No concerns."),
+]
+
 # Transaction activity levels.
 CORPORATE_TX_MULTIPLIER = 3.0
 HIDDEN_RISK_TX_MULTIPLIER = 2.0
@@ -305,6 +332,37 @@ def build_feedback_df(spark, count, customer_count, seed):
             F.date_sub(F.current_date(), F.floor(F.rand(seed + 2) * 91).cast("int")),
             "yyyy-MM-dd",
         ).alias("review_date"),
+        # Filled in by the review app (app/review_app.py) for decisions on stage 3 cases.
+        F.lit(None).cast("string").alias("case_id"),
+        F.lit(None).cast("string").alias("investigator_notes"),
+    )
+
+
+def random_note(notes, seed):
+    """Pick one (document_type, text) pair at random, as a struct column."""
+    structs = [F.struct(F.lit(doc).alias("document_type"), F.lit(text).alias("text")) for doc, text in notes]
+    index = (F.floor(F.rand(seed) * len(notes)) + 1).cast("int")
+    return F.element_at(F.array(*structs), index)
+
+
+def build_notes_df(customers, seed):
+    """Notes linked to customers: behaviour notes for hidden-risk customers, ring alerts, routine notes."""
+    typology = F.col("hidden_typology")
+    typology_note = F.when(typology == "structuring", random_note(TYPOLOGY_NOTES["structuring"], seed + 1))
+    for offset, name in enumerate(["crypto", "wire"], start=2):
+        typology_note = typology_note.when(typology == name, random_note(TYPOLOGY_NOTES[name], seed + offset))
+
+    behaviour = customers.where(typology.isNotNull() & (F.rand(seed) < TYPOLOGY_NOTE_RATE)).select(
+        "customer_id", typology_note.alias("note")
+    )
+    ring = customers.where(F.col("ip_ring").isNotNull() & (F.rand(seed + 4) < RING_NOTE_RATE)).select(
+        "customer_id", random_note(RING_NOTES, seed + 5).alias("note")
+    )
+    benign = customers.where(typology.isNull() & (F.rand(seed + 6) < BENIGN_NOTE_RATE)).select(
+        "customer_id", random_note(BENIGN_NOTES, seed + 7).alias("note")
+    )
+    return behaviour.unionByName(ring).unionByName(benign).select(
+        "customer_id", F.col("note.document_type").alias("document_type"), F.col("note.text").alias("text")
     )
 
 
@@ -413,7 +471,9 @@ def main():
             Row(customer_id="C00200", document_type="Corp_Registry", text="Complex ownership structure. UBO obfuscated behind two layers of offshore holding companies in high-risk jurisdictions."),
         ]
         agent_text_data = remap_customer_ids(agent_text_data, customer_count)
-        write_table(spark, spark.createDataFrame(agent_text_data), "unstructured_notes")
+        notes_df = spark.createDataFrame(agent_text_data).select("customer_id", "document_type", "text")
+        notes_df = notes_df.unionByName(build_notes_df(customers, seed + 400))
+        write_table(spark, notes_df, "unstructured_notes")
 
         customers.unpersist()
         print("Database setup complete. All tables are ready for querying.")

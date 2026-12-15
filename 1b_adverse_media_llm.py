@@ -8,19 +8,10 @@ Cloudera AI Inference service, which judges whether the article shows the
 customer is involved in financial crime. It writes one scored row per article
 to adverse_media_llm, which the rules engine in 2b_risk_scoring.py uses.
 
-Configuration (set as environment variables on the CAI job or project):
-  AML_CAII_BASE_URL  Model endpoint base URL, e.g.
-                     https://<domain>/namespaces/serving-default/endpoints/<endpoint-name>/v1
-  AML_CAII_MODEL     Model id served by the endpoint, e.g. meta/llama-3.1-8b-instruct
-  AML_CAII_API_KEY   CDP token (optional). Falls back to CDP_TOKEN, then to the
-                     session token in /tmp/jwt.
-  AML_LLM_MAX_WORKERS  Parallel requests (default 4)
+Endpoint settings are described in aml_llm.py.
 """
 
-import json
 import os
-import re
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -28,12 +19,9 @@ import requests
 from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, StringType, StructField, StructType
 
+import aml_llm
+
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
-BASE_URL = os.getenv("AML_CAII_BASE_URL", "")
-MODEL = os.getenv("AML_CAII_MODEL", "")
-MAX_WORKERS = max(1, int(os.getenv("AML_LLM_MAX_WORKERS", "4")))
-REQUEST_TIMEOUT_SECONDS = 60
-MAX_ATTEMPTS = 3
 
 SUBJECT_ROLES = {"convicted", "accused", "regulatory_finding", "victim", "cleared", "neutral", "positive"}
 CATEGORIES = {
@@ -70,32 +58,8 @@ Return JSON with exactly these keys:
 </article>"""
 
 
-def get_api_key():
-    token = os.getenv("AML_CAII_API_KEY") or os.getenv("CDP_TOKEN")
-    if token:
-        return token
-    try:
-        with open("/tmp/jwt") as jwt_file:
-            return json.load(jwt_file)["access_token"]
-    except (OSError, ValueError, KeyError) as error:
-        raise RuntimeError(
-            "No CDP token found. Set AML_CAII_API_KEY (or CDP_TOKEN), or run inside a "
-            "Cloudera AI session where /tmp/jwt is available."
-        ) from error
-
-
-def chat_completions_url():
-    url = BASE_URL.rstrip("/")
-    return url if url.endswith("/chat/completions") else f"{url}/chat/completions"
-
-
-def parse_assessment(content):
-    """Extract and validate the JSON object from the model reply."""
-    match = re.search(r"\{.*\}", content, re.DOTALL)
-    if not match:
-        raise ValueError(f"No JSON object in model reply: {content[:200]!r}")
-    data = json.loads(match.group(0))
-
+def parse_assessment(data):
+    """Validate the model's JSON reply."""
     score = min(1.0, max(0.0, float(data["risk_score"])))
     role = str(data.get("subject_role", "")).strip().lower()
     category = str(data.get("category", "")).strip().lower()
@@ -107,56 +71,26 @@ def parse_assessment(content):
     }
 
 
-def classify_article(session, api_key, article):
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": USER_PROMPT_TEMPLATE.format(article=article)},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 300,
-        "stream": False,
-    }
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-
-    last_error = None
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            response = session.post(
-                chat_completions_url(), headers=headers, json=payload, timeout=REQUEST_TIMEOUT_SECONDS
-            )
-            if response.status_code == 429 or response.status_code >= 500:
-                raise requests.HTTPError(f"HTTP {response.status_code}: {response.text[:200]}")
-            response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
-            return parse_assessment(content)
-        except (requests.RequestException, ValueError, KeyError, IndexError) as error:
-            last_error = error
-            if attempt < MAX_ATTEMPTS:
-                time.sleep(2 ** attempt)
-    raise RuntimeError(f"LLM classification failed after {MAX_ATTEMPTS} attempts: {last_error}")
-
-
 def main():
-    if not BASE_URL or not MODEL:
-        raise RuntimeError("Set AML_CAII_BASE_URL and AML_CAII_MODEL to your Cloudera AI Inference endpoint.")
-    api_key = get_api_key()
+    aml_llm.require_config()
+    api_key = aml_llm.get_api_key()
+    workers = aml_llm.max_workers()
 
     spark = SparkSession.builder.appName("AML_Adverse_Media_LLM").enableHiveSupport().getOrCreate()
     try:
         articles = spark.table(f"{DATABASE}.adverse_media").select("customer_id", "article_snippet").collect()
-        print(f"Classifying {len(articles)} adverse media articles with {MODEL} ({MAX_WORKERS} parallel requests)...")
+        print(f"Classifying {len(articles)} adverse media articles with {aml_llm.MODEL} ({workers} parallel requests)...")
 
         session = requests.Session()
 
         def score(row):
             try:
-                return row, classify_article(session, api_key, row["article_snippet"]), None
+                prompt = USER_PROMPT_TEMPLATE.format(article=row["article_snippet"])
+                return row, aml_llm.ask_json(session, api_key, SYSTEM_PROMPT, prompt, parse_assessment), None
             except RuntimeError as error:
                 return row, None, error
 
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(score, articles))
 
         failures = [(row, error) for row, _, error in results if error is not None]
@@ -176,7 +110,7 @@ def main():
                 assessment["llm_subject_role"],
                 assessment["llm_category"],
                 assessment["llm_rationale"],
-                MODEL,
+                aml_llm.MODEL,
                 scored_at,
             ))
             print(

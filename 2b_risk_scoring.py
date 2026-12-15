@@ -17,17 +17,15 @@ distributed inference. High-risk alerts are routed to the EDD queue.
 
 import os
 
-import mlflow
-import mlflow.catboost
 import pandas as pd
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType
 from pyspark.sql.utils import AnalysisException
 
+from aml_model import fetch_latest_model, model_feature_spec
+
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
-EXPERIMENT_NAME = os.getenv("AML_MLFLOW_EXPERIMENT", "AML_Behavioral_Scoring")
-TRAINING_RUN_NAME = "CatBoost_Regular_Scoring"
 EDD_THRESHOLD = 70.0
 SEVERE_MEDIA_THRESHOLD = 0.85  # LLM risk score from 1b_adverse_media_llm.py
 
@@ -59,37 +57,6 @@ def load_llm_media_scores(spark):
     except AnalysisException as error:
         raise RuntimeError(f"{table} not found. Run 1b_adverse_media_llm.py first.") from error
     return scores.groupBy("customer_id").agg(F.max("llm_risk_score").alias("llm_media_risk_score"))
-
-
-def fetch_latest_model():
-    """Load the latest completed training run's model and its alert cut-off."""
-    experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
-    if experiment is None:
-        raise RuntimeError(
-            f"MLflow experiment '{EXPERIMENT_NAME}' was not found. Run 2a_model_training.py first."
-        )
-
-    runs = mlflow.search_runs(
-        experiment_ids=[experiment.experiment_id],
-        filter_string=(
-            "attributes.status = 'FINISHED' "
-            f"and tags.mlflow.runName = '{TRAINING_RUN_NAME}' "
-            "and metrics.ml_alert_threshold >= 0"
-        ),
-        order_by=["start_time DESC"],
-        max_results=1,
-    )
-    if runs.empty:
-        raise RuntimeError(
-            f"No completed '{TRAINING_RUN_NAME}' run with an alert threshold found in MLflow. "
-            "Run 2a_model_training.py first."
-        )
-
-    latest = runs.iloc[0]
-    threshold = float(latest["metrics.ml_alert_threshold"])
-    print(f"Loading latest MLflow model from Run ID: {latest.run_id} (alert cut-off {threshold:.4f})")
-    model = mlflow.catboost.load_model(f"runs:/{latest.run_id}/catboost_model")
-    return model, threshold
 
 
 def scale_to_edd(probability, cutoff):
@@ -127,8 +94,7 @@ def main():
 
         # 2. Setup Behavioral ML Engine
         catboost_model, ml_cutoff = fetch_latest_model()
-        feature_names = list(catboost_model.feature_names_)
-        categorical_names = {feature_names[i] for i in catboost_model.get_cat_feature_indices()}
+        feature_names, categorical_names = model_feature_spec(catboost_model)
 
         required_columns = set(feature_names) | {
             "customer_id", "entity_type", "industry_segment", "sanctions_hit", "pep_status",
