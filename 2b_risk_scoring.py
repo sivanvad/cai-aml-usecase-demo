@@ -2,16 +2,24 @@
 2b_risk_scoring.py
 Cloudera AI (CAI) AML Pipeline - Dual-Engine Scoring Phase
 -------------------------------------------------------------------
-This script executes the daily production scoring run. It applies the 
+This script executes the daily production scoring run. It applies the
 deterministic Rules Matrix natively in PySpark, fetches the latest
 trained ML model from MLflow, and uses a Pandas UDF to execute
 distributed inference. High-risk alerts are routed to the EDD queue.
-The adverse media rule uses the LLM scores from 1b_adverse_media_llm.py.
+
+- The adverse media rule uses the LLM scores from 1b_adverse_media_llm.py.
+- The model's feature list comes from the model itself, so it always
+  matches what 2a_model_training.py trained on.
+- The ML alert cut-off comes from the training run in MLflow. The model
+  probability is rescaled so that cut-off lands on EDD_THRESHOLD, which
+  keeps rule and ML scores on one 0-100 scale for MAX() blending.
 """
 
 import os
-import pandas as pd
+
+import mlflow
 import mlflow.catboost
+import pandas as pd
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType
@@ -22,16 +30,6 @@ EXPERIMENT_NAME = os.getenv("AML_MLFLOW_EXPERIMENT", "AML_Behavioral_Scoring")
 TRAINING_RUN_NAME = "CatBoost_Regular_Scoring"
 EDD_THRESHOLD = 70.0
 SEVERE_MEDIA_THRESHOLD = 0.85  # LLM risk score from 1b_adverse_media_llm.py
-FEATURE_COLS = [
-    "age_years",
-    "account_age_months",
-    "declared_annual_income",
-    "tx_volume_peer_deviation",
-    "cash_ratio_peer_deviation",
-    "crypto_to_total_ratio",
-    "shared_ip_count",
-    "linked_customer_count",
-]
 
 
 def apply_rules_engine(df):
@@ -64,32 +62,45 @@ def load_llm_media_scores(spark):
 
 
 def fetch_latest_model():
-    """Load the latest completed model logged by the training workflow."""
-    mlflow.set_experiment(EXPERIMENT_NAME)
+    """Load the latest completed training run's model and its alert cut-off."""
     experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
     if experiment is None:
-        raise RuntimeError(f"MLflow experiment '{EXPERIMENT_NAME}' was not found")
-    
+        raise RuntimeError(
+            f"MLflow experiment '{EXPERIMENT_NAME}' was not found. Run 2a_model_training.py first."
+        )
+
     runs = mlflow.search_runs(
         experiment_ids=[experiment.experiment_id],
         filter_string=(
             "attributes.status = 'FINISHED' "
-            f"and tags.mlflow.runName = '{TRAINING_RUN_NAME}'"
+            f"and tags.mlflow.runName = '{TRAINING_RUN_NAME}' "
+            "and metrics.ml_alert_threshold >= 0"
         ),
         order_by=["start_time DESC"],
         max_results=1,
     )
-    
     if runs.empty:
         raise RuntimeError(
-            f"No completed '{TRAINING_RUN_NAME}' model found in MLflow. "
+            f"No completed '{TRAINING_RUN_NAME}' run with an alert threshold found in MLflow. "
             "Run 2a_model_training.py first."
         )
-        
-    latest_run_id = runs.iloc[0].run_id
-    model_uri = f"runs:/{latest_run_id}/catboost_model"
-    print(f"Loading latest MLflow model from Run ID: {latest_run_id}")
-    return mlflow.catboost.load_model(model_uri)
+
+    latest = runs.iloc[0]
+    threshold = float(latest["metrics.ml_alert_threshold"])
+    print(f"Loading latest MLflow model from Run ID: {latest.run_id} (alert cut-off {threshold:.4f})")
+    model = mlflow.catboost.load_model(f"runs:/{latest.run_id}/catboost_model")
+    return model, threshold
+
+
+def scale_to_edd(probability, cutoff):
+    """Map probability to 0-100 so that the training run's cut-off lands exactly on EDD_THRESHOLD."""
+    cutoff = min(max(cutoff, 1e-6), 1 - 1e-6)
+    return F.round(
+        F.when(probability < cutoff, probability / cutoff * EDD_THRESHOLD).otherwise(
+            EDD_THRESHOLD + (probability - cutoff) / (1 - cutoff) * (100.0 - EDD_THRESHOLD)
+        ),
+        2,
+    )
 
 
 def main():
@@ -115,56 +126,36 @@ def main():
         ruled_df = apply_rules_engine(features_df)
 
         # 2. Setup Behavioral ML Engine
-        required_columns = set(FEATURE_COLS) | {
-            "customer_id",
-            "entity_type",
-            "industry_segment",
-            "sanctions_hit",
-            "pep_status",
+        catboost_model, ml_cutoff = fetch_latest_model()
+        feature_names = list(catboost_model.feature_names_)
+        categorical_names = {feature_names[i] for i in catboost_model.get_cat_feature_indices()}
+
+        required_columns = set(feature_names) | {
+            "customer_id", "entity_type", "industry_segment", "sanctions_hit", "pep_status",
         }
         missing_columns = required_columns - set(features_df.columns)
         if missing_columns:
             raise ValueError(f"Feature table is missing required columns: {sorted(missing_columns)}")
-        
-        # Load model from MLflow and broadcast to worker nodes
-        catboost_model = fetch_latest_model()
+
+        # Same preparation as training: 'Unknown' for missing categories, 0 for missing numbers.
+        model_inputs = F.struct(*[
+            F.coalesce(F.col(name).cast("string"), F.lit("Unknown")).alias(name)
+            if name in categorical_names
+            else F.coalesce(F.col(name).cast("double"), F.lit(0.0)).alias(name)
+            for name in feature_names
+        ])
+
+        # Broadcast the model to worker nodes once instead of shipping it with every task
         broadcast_model = spark.sparkContext.broadcast(catboost_model)
 
         @F.pandas_udf(DoubleType())
-        def predict_ml_score(
-            age_years: pd.Series,
-            account_age_months: pd.Series,
-            declared_annual_income: pd.Series,
-            tx_volume_peer_deviation: pd.Series,
-            cash_ratio_peer_deviation: pd.Series,
-            crypto_to_total_ratio: pd.Series,
-            shared_ip_count: pd.Series,
-            linked_customer_count: pd.Series,
-        ) -> pd.Series:
-            model_features = pd.DataFrame(
-                dict(
-                    zip(
-                        FEATURE_COLS,
-                        [
-                            age_years,
-                            account_age_months,
-                            declared_annual_income,
-                            tx_volume_peer_deviation,
-                            cash_ratio_peer_deviation,
-                            crypto_to_total_ratio,
-                            shared_ip_count,
-                            linked_customer_count,
-                        ],
-                    )
-                )
-            ).fillna(0)
-            scores = broadcast_model.value.predict_proba(model_features)[:, 1] * 100.0
-            return pd.Series(scores)
+        def predict_probability(features: pd.DataFrame) -> pd.Series:
+            model = broadcast_model.value
+            return pd.Series(model.predict_proba(features[feature_names])[:, 1])
 
         print("Executing distributed ML inference via Pandas UDF...")
-        scored_df = ruled_df.withColumn(
-            "ml_score", 
-            predict_ml_score(*[F.col(column) for column in FEATURE_COLS])
+        scored_df = ruled_df.withColumn("ml_probability", predict_probability(model_inputs)).withColumn(
+            "ml_score", scale_to_edd(F.col("ml_probability"), ml_cutoff)
         )
 
         # 3. Blend Scores and Apply High-Recall Thresholding
@@ -179,8 +170,8 @@ def main():
         )
 
         output_cols = [
-            "customer_id", "entity_type", "industry_segment", 
-            "rule_score", "rule_reason", "llm_media_risk_score", "ml_score",
+            "customer_id", "entity_type", "industry_segment",
+            "rule_score", "rule_reason", "llm_media_risk_score", "ml_probability", "ml_score",
             "final_risk_score", "routing_decision"
         ]
         final_scores_df = final_df.select(output_cols)
@@ -192,11 +183,19 @@ def main():
 
         edd_queue_table = f"{DATABASE}.edd_alerts_queue"
         print(f"Routing high-recall alerts to {edd_queue_table}...")
-        
+
         # Read from materialized table to avoid DAG double-execution
         edd_df = spark.table(scores_table).filter(F.col("routing_decision") == "EDD_Queue")
         edd_df.write.mode("overwrite").saveAsTable(edd_queue_table)
 
+        summary = edd_df.groupBy(
+            F.when(F.col("rule_score") >= EDD_THRESHOLD, "rules").otherwise("ml_only").alias("source")
+        ).count().collect()
+        counts = {row["source"]: row["count"] for row in summary}
+        print(
+            f"EDD queue: {sum(counts.values())} customers "
+            f"({counts.get('rules', 0)} from rules, {counts.get('ml_only', 0)} caught only by ML)."
+        )
         print("SUCCESS: Production scoring complete. EDD queue is ready for Agentic Enrichment.")
 
     finally:

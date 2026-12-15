@@ -17,6 +17,8 @@ from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
+CASH_REPORTING_THRESHOLD = 10000.0  # deposits at or above this trigger a currency transaction report
+STRUCTURING_BAND_LOW = 8000.0  # deposits from here up to the threshold suggest structuring
 
 
 def build_transaction_features(transactions_df):
@@ -31,6 +33,14 @@ def build_transaction_features(transactions_df):
         F.sum(F.when(tx_type == "International Wire", F.col("amount")).otherwise(0)).alias("high_risk_wire_volume"),
         F.sum(F.when(F.col("is_cross_border") == 1, F.col("amount")).otherwise(0)).alias("cross_border_volume"),
         F.sum(F.when(tx_type.isin("Cash Deposit", "Cash Withdrawal"), F.col("amount")).otherwise(0)).alias("cash_volume"),
+        F.sum(
+            F.when(
+                (tx_type == "Cash Deposit")
+                & (F.col("amount") >= STRUCTURING_BAND_LOW)
+                & (F.col("amount") < CASH_REPORTING_THRESHOLD),
+                1,
+            ).otherwise(0)
+        ).alias("structuring_tx_count"),
     ).withColumn(
         "crypto_to_total_ratio", 
         F.col("crypto_volume") / (F.col("tx_30d_volume") + 1e-5)
@@ -192,6 +202,10 @@ def main():
             .join(graph_features_df, on="customer_id", how="left")
             .join(nlp_features, on="customer_id", how="left")
             .fillna(0.0) # Zero out nulls for XGBoost/CatBoost input
+            .withColumn(
+                "cross_border_to_income_ratio",
+                F.col("cross_border_volume") / (F.col("declared_annual_income") + 1.0),
+            )
         )
 
         output_table = f"{DATABASE}.customer_features_base"

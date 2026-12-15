@@ -361,6 +361,17 @@ def main():
 
         write_table(spark, customers.select(*CUSTOMER_COLUMNS), "customers")
         print_hidden_risk_summary(customers)
+        # Evaluation only: lets 2a_model_training.py measure how many planted customers
+        # the model catches. Never use it as a model input; production has no such table.
+        write_table(
+            spark,
+            customers.select(
+                "customer_id",
+                F.coalesce(F.col("hidden_typology"), F.lit("none")).alias("hidden_typology"),
+                F.col("ip_ring").isNotNull().cast("int").alias("in_ip_ring"),
+            ),
+            "synthetic_ground_truth",
+        )
         write_table(
             spark,
             build_transaction_df(customers, transaction_count / customer_count, seed + 100),
