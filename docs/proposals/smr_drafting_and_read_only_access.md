@@ -1,14 +1,14 @@
 # Proposal: SMR drafting and read-only access in the review app
 
 **Status:** draft, not applied. Waiting until the changes up to commit
-`0c07975` (investigator identity on decisions) have been tested on Cloudera AI.
+`7fda8ae` (investigator identity on decisions) have been tested on Cloudera AI.
 
 ## Why
 
 An assessment of how much of the end-to-end AML flow the demo covers found
 two gaps that are cheap to close and strengthen the governance story:
 
-1. **Recording who made each decision.** Done in `0c07975`.
+1. **Recording who made each decision.** Done in `7fda8ae`.
 2. **Regulatory reporting.** The demo stops at an LLM recommendation to
    escalate. This proposal carries a confirmed case through to an approved
    Suspicious Matter Report (SMR).
