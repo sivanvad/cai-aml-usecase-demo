@@ -432,6 +432,7 @@ These go beyond the SMR feature. They keep the rest of the demo consistent with 
 
 - Reassess the AML lifecycle coverage. Regulatory reporting moves from "not
   covered" to "covered up to an approved report".
-- Update the demo guide (draft at `/tmp/aml-demo-guide/demo_guide.md`, not
-  yet in the repo). It should use Australian terms, describe the SMR step
-  and the read-only check, and include the lifecycle coverage section.
+- Update the demo guide (`docs/demo_guide.md`). It should use Australian
+  terms, describe the SMR step and the read-only check, and include the
+  lifecycle coverage section. Then build the matching HTML page and link the
+  guide from the README.
