@@ -66,6 +66,7 @@ CORPORATE_TX_MULTIPLIER = 3.0
 HIDDEN_RISK_TX_MULTIPLIER = 2.0
 CORPORATE_AMOUNT_MULTIPLIER = 3.0
 MAX_TX_PER_CUSTOMER = 9999
+SYNTHETIC_INVESTIGATORS = 8  # distinct investigator IDs on the historical feedback rows
 
 CUSTOMER_COLUMNS = [
     "customer_id",
@@ -335,6 +336,11 @@ def build_feedback_df(spark, count, customer_count, seed):
         # Filled in by the review app (app/review_app.py) for decisions on stage 3 cases.
         F.lit(None).cast("string").alias("case_id"),
         F.lit(None).cast("string").alias("investigator_notes"),
+        # Who made the decision. The review app records the signed-in Cloudera AI user;
+        # these historical rows get synthetic IDs INV01 to INV08.
+        F.format_string(
+            "INV%02d", (F.floor(F.rand(seed + 3) * SYNTHETIC_INVESTIGATORS) + 1).cast("int")
+        ).alias("investigator_id"),
     )
 
 

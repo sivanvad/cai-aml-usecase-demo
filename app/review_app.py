@@ -5,6 +5,11 @@ Investigators work through the case files written by 3_edd_enrichment.py and
 record a decision for each case. Decisions are appended to compliance_feedback.
 All reads and writes go through Impala.
 
+Each decision records the signed-in user, which Cloudera AI passes to the app
+in the REMOTE-USER header. If the header is missing (for example, when the
+application allows unauthenticated access), the app shows cases but does not
+let anyone record a decision.
+
 Connection settings (environment variables), either:
   AML_IMPALA_CONNECTION  Name of a Cloudera AI data connection to an Impala
                          virtual warehouse (recommended), or
@@ -87,6 +92,12 @@ def run_query(sql, parameters=None, fetch=True):
             get_connection.clear()
 
 
+def current_investigator():
+    """The signed-in Cloudera AI user, from the header the platform adds to app requests."""
+    user = (st.context.headers.get("REMOTE-USER") or "").strip()
+    return user or None
+
+
 @st.cache_data(ttl=300)
 def load_cases():
     return run_query(
@@ -102,7 +113,8 @@ def load_cases():
 @st.cache_data(ttl=60)
 def load_decisions():
     decisions = run_query(
-        f"""SELECT alert_id, case_id, investigator_disposition, review_date, investigator_notes
+        f"""SELECT alert_id, case_id, investigator_disposition, review_date, investigator_notes,
+                   investigator_id
             FROM {FEEDBACK_TABLE}
             WHERE case_id IS NOT NULL"""
     )
@@ -110,12 +122,14 @@ def load_decisions():
     return decisions.sort_values("alert_id").drop_duplicates("case_id", keep="last")
 
 
-def record_decision(case, disposition, notes):
+def record_decision(case, disposition, notes, investigator):
     now = datetime.now(timezone.utc)
     run_query(
         f"""INSERT INTO {FEEDBACK_TABLE}
-                (alert_id, customer_id, investigator_disposition, review_date, case_id, investigator_notes)
-            VALUES (%(alert_id)s, %(customer_id)s, %(disposition)s, %(review_date)s, %(case_id)s, %(notes)s)""",
+                (alert_id, customer_id, investigator_disposition, review_date, case_id, investigator_notes,
+                 investigator_id)
+            VALUES (%(alert_id)s, %(customer_id)s, %(disposition)s, %(review_date)s, %(case_id)s, %(notes)s,
+                    %(investigator)s)""",
         {
             "alert_id": f"REV-{now:%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}",
             "customer_id": case["customer_id"],
@@ -123,6 +137,7 @@ def record_decision(case, disposition, notes):
             "review_date": f"{now:%Y-%m-%d}",
             "case_id": case["case_id"],
             "notes": notes.strip()[:2000] or None,
+            "investigator": investigator,
         },
         fetch=False,
     )
@@ -136,7 +151,7 @@ def parse_json(text, default):
         return default
 
 
-def show_case(case, decision):
+def show_case(case, decision, investigator):
     evidence = parse_json(case["evidence_json"], {})
     st.subheader(f"{case['case_id']} · {case['customer_id']}")
 
@@ -178,7 +193,13 @@ def show_case(case, decision):
     st.divider()
     if decision is not None:
         st.info(f"Last decision: **{decision['investigator_disposition']}** on {decision['review_date']}"
+                f" by {decision['investigator_id'] or 'unknown'}"
                 + (f". Notes: {decision['investigator_notes']}" if decision["investigator_notes"] else ""))
+
+    if investigator is None:
+        st.warning("You can't record decisions because the app can't tell who you are. "
+                   "Turn off unauthenticated access for this application in Cloudera AI.")
+        return
 
     with st.form(f"decision-{case['case_id']}", clear_on_submit=True):
         st.markdown("**Record your decision**")
@@ -188,7 +209,7 @@ def show_case(case, decision):
             if disposition is None:
                 st.error("Choose True Positive or False Positive first.")
                 return
-            record_decision(case, disposition, notes)
+            record_decision(case, disposition, notes, investigator)
             st.success(f"Saved {disposition} for {case['case_id']}.")
             st.rerun()
 
@@ -196,6 +217,7 @@ def show_case(case, decision):
 def main():
     st.set_page_config(page_title="EDD case review", layout="wide")
     st.title("EDD case review")
+    investigator = current_investigator()
 
     try:
         cases = load_cases()
@@ -213,6 +235,10 @@ def main():
     ).rename(columns={"investigator_disposition": "decision"})
 
     with st.sidebar:
+        if investigator:
+            st.caption(f"Signed in as **{investigator}**")
+        else:
+            st.warning("Not signed in: decisions are disabled.")
         st.header("Filters")
         sources = st.multiselect("Alert source", ["rules", "ml_only"], default=["rules", "ml_only"])
         actions = st.multiselect(
@@ -262,7 +288,7 @@ def main():
     )
     case = cases[cases["case_id"] == case_id].iloc[0]
     match = decisions[decisions["case_id"] == case_id]
-    show_case(case, match.iloc[0] if not match.empty else None)
+    show_case(case, match.iloc[0] if not match.empty else None, investigator)
 
 
 main()

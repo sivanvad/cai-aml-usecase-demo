@@ -62,9 +62,15 @@ evidence, a recommended action and a confidence level. The recommendation
 is advice only; the investigator's True Positive / False Positive decision
 is what gets recorded. Case IDs (`CASE-<customer_id>`) stay the same when
 step 3 reruns, so earlier decisions still match their cases.
+Each decision also records who made it: the signed-in Cloudera AI user, which
+the platform passes to the app. Keep unauthenticated access turned off for
+the application, because without a signed-in user the app does not let
+anyone record decisions.
 
 Rerunning step 0 recreates `compliance_feedback` and erases recorded
-decisions.
+decisions. To add the `investigator_id` column to an existing table and keep
+its decisions, run this in Impala instead:
+`ALTER TABLE aml_demo_db.compliance_feedback ADD COLUMNS (investigator_id STRING)`.
 
 ## Settings
 
