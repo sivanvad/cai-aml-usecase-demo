@@ -2,6 +2,7 @@ import os
 
 from pyspark.sql import Row, SparkSession
 from pyspark.sql import functions as F
+import cml.data_v1 as cmldata
 
 STANDARD_COUNTRIES = ["US", "UK", "CA", "AU", "DE", "FR", "JP"]
 HIGH_RISK_COUNTRIES = ["PA", "KY", "BS", "CY", "VG"]
@@ -20,6 +21,11 @@ INDIVIDUAL_WEIGHTS = [0.6, 0.3, 0.1]
 CORPORATE_SEGMENTS = ["Retail", "Real Estate", "Crypto/MSB", "Manufacturing"]
 CORPORATE_WEIGHTS = [0.4, 0.3, 0.1, 0.2]
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
+
+CONNECTION_NAME = os.getenv("CONNECTION_NAME", "psanz-az-dl")
+ADLS_SA = os.getenv("ADLS_SA", "")
+ADLS_CONT = os.getenv("ADLS_CONT", "aml")
+DL_LOCATION = f"abfss://{ADLS_CONT}@{ADLS_SA}.dfs.core.windows.net/data"
 
 # Hidden money-laundering behaviour. These customers have no sanctions or PEP
 # flag, so the rules engine cannot see them. They can be found only through
@@ -415,9 +421,11 @@ def main():
     feedback_count = env_int("AML_FEEDBACK_COUNT", 500)
     seed = env_int("AML_RANDOM_SEED", 42)
 
-    spark = SparkSession.builder.appName("AML_Database_Setup").enableHiveSupport().getOrCreate()
+    #spark = SparkSession.builder.appName("AML_Database_Setup").enableHiveSupport().getOrCreate()
+    conn = cmldata.get_connection(CONNECTION_NAME)
+    spark = conn.get_spark_session()
     try:
-        spark.sql(f"CREATE DATABASE IF NOT EXISTS {DATABASE}")
+        spark.sql(f"CREATE DATABASE IF NOT EXISTS {DATABASE} LOCATION \'{DL_LOCATION}\'")
         print(f"Database '{DATABASE}' is ready.")
 
         # Cached so transactions and network logs see the same hidden-risk assignments.

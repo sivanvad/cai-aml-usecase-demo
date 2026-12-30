@@ -15,7 +15,9 @@ import os
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
+import cml.data_v1 as cmldata
 
+CONNECTION_NAME = os.getenv("CONNECTION_NAME", "psanz-az-dl")
 DATABASE = os.getenv("AML_DATABASE", "aml_demo_db")
 CASH_REPORTING_THRESHOLD = 10000.0  # deposits at or above this trigger a currency transaction report
 STRUCTURING_BAND_LOW = 8000.0  # deposits from here up to the threshold suggest structuring
@@ -163,13 +165,16 @@ def build_media_features(adverse_media_df):
 
 
 def main():
-    spark = (
-        SparkSession.builder.appName("AML_Batch_Feature_Engineering")
-        .config("spark.sql.adaptive.enabled", "true")
-        .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
-        .enableHiveSupport()
-        .getOrCreate()
-    )
+    # spark = (
+    #     SparkSession.builder.appName("AML_Batch_Feature_Engineering")
+    #     .config("spark.sql.adaptive.enabled", "true")
+    #     .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
+    #     .enableHiveSupport()
+    #     .getOrCreate()
+    # )
+
+    conn = cmldata.get_connection(CONNECTION_NAME)
+    spark = conn.get_spark_session()
 
     try:
         print(f"Loading raw tables from {DATABASE}...")
